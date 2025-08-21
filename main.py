@@ -8,12 +8,55 @@ from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 
+import pydantic
 import pygame
 import mutagen
 import loguru
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox
+from pydantic import BaseModel
 
+SETTINGS_PATH = Path(__file__).parent / 'settings.json'
+
+
+class Settings(BaseModel):
+    ad_path: str = ""
+    music_path: str = ""
+    internal_volume: float
+    ad_interval: int = 600
+
+    @property
+    def volume(self):
+        return self.internal_volume
+
+    @volume.setter
+    def volume(self, value):
+        pygame.mixer.music.set_volume(value)
+        self.internal_volume = value
+
+    def save_settings(self):
+        with SETTINGS_PATH.open('w') as fp:
+            fp.write(self.model_dump_json(indent=4))
+
+
+    @staticmethod
+    def load_settings():
+        with SETTINGS_PATH.open('r') as fp:
+            return Settings.model_validate_json(fp.read())
+
+    def is_all_set(self):
+        return (
+                self.ad_path
+                and self.music_path
+                and self.volume
+                and self.ad_interval
+        )
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+        self.save_settings()
+
+    def __del__(self):
+        self.save_settings()
 
 class TrackType(enum.Enum):
     MUSIC = enum.auto()
@@ -42,7 +85,16 @@ class MusicPlayer:
 
         # Инициализация pygame для воспроизведения звука
         pygame.mixer.init()
-        pygame.mixer.music.set_volume(1.0)
+        try:
+            self.settings = Settings.load_settings()
+        except FileNotFoundError:
+            logger.warning('settings.json not found. Creating default.')
+            self.settings = Settings()
+        except pydantic.ValidationError:
+            logger.fatal('Settings corrupted. Delete settings.json explicitly.')
+
+        pygame.mixer.music.set_volume(self.settings.volume)
+
         # Списки файлов
         self.music_files = []
         self.ad_files = []
@@ -50,17 +102,15 @@ class MusicPlayer:
         self.playlist = queue.Queue()
 
         # Переменные для хранения путей
-        self.music_folder = str(Path(__file__).parent / "music")
-        self.ad_folder = str(Path(__file__).parent / "ad")
         try:
             self.scan_music_files()
         except FileNotFoundError:
-            self.music_folder = ""
+            self.settings.music_path = Path("")
 
         try:
             self.scan_ad_files()
         except FileNotFoundError:
-            self.ad_folder = ""
+            self.settings.ad_path = Path("")
 
         # Текущий трек и реклама
         self.current_music_index = 0
@@ -74,9 +124,11 @@ class MusicPlayer:
 
         # Время последней рекламы
         self.last_ad_time = time.time()
-        self.ad_interval = 600  # 10 минут в секундах
 
-        self.player_state = PlayerState.STOP
+        if self.settings.is_all_set():
+            self.player_state = PlayerState.PLAY
+        else:
+            self.player_state = PlayerState.STOP
 
         # Флаг для отслеживания воспроизведения рекламы
         self.is_playing_ad = False
@@ -117,17 +169,17 @@ class MusicPlayer:
 
         # Время на рекламу
         self.ad_interval_entry = tk.Entry(top_frame)
-        self.ad_interval_entry.insert(0, str(self.ad_interval))
+        self.ad_interval_entry.insert(0, str(self.settings.ad_interval))
         self.ad_interval_entry.pack(side=tk.LEFT, padx=15)
 
         self.ad_interval_btn = tk.Button(top_frame, text="Сохранить", command=self.save_ad_interval)
         self.ad_interval_btn.pack(side=tk.LEFT, padx=5)
 
         # Метки для отображения выбранных папок
-        self.music_label = tk.Label(middle_frame, text=self.music_folder or "Не выбрано", wraplength=250)
+        self.music_label = tk.Label(middle_frame, text=self.settings.music_path or "Не выбрано", wraplength=250)
         self.music_label.pack(side=tk.LEFT, padx=5)
 
-        self.ad_label = tk.Label(middle_frame, text=self.ad_folder or "Не выбрано", wraplength=250)
+        self.ad_label = tk.Label(middle_frame, text=self.settings.ad_path or "Не выбрано", wraplength=250)
         self.ad_label.pack(side=tk.LEFT, padx=5)
 
         self.ad_interval_label = tk.Label(middle_frame, text="Интервал рекламы", wraplength=250)
@@ -148,7 +200,7 @@ class MusicPlayer:
 
         self.volume = tk.Scale(bottom_frame, from_=0, to=100,
                                orient=tk.HORIZONTAL, label="Volume", command=self.set_volume)
-        self.volume.set(100)
+        self.volume.set(int(self.settings.volume*100))
         self.volume.pack(side=tk.LEFT, padx=5)
 
         # Информация о текущем треке
@@ -181,7 +233,7 @@ class MusicPlayer:
     def save_ad_interval(self):
         try:
             ad_interval = int(self.ad_interval_entry.get())
-            self.ad_interval = ad_interval
+            self.settings.ad_interval = ad_interval
             messagebox.showinfo("Успех", f"Интервал рекламы сохранен на {ad_interval} секунд ({ad_interval / 60} минут)")
             self.logger.info('Ad interval set to {}', ad_interval)
         except ValueError:
@@ -190,7 +242,7 @@ class MusicPlayer:
     def select_music_folder(self):
         folder = filedialog.askdirectory()
         if folder:
-            self.music_folder = folder
+            self.settings.music_path = folder
             self.music_label.config(text=folder)
             self.scan_music_files()
             self.logger.info('Music folder set to {}', folder)
@@ -198,19 +250,19 @@ class MusicPlayer:
     def select_ad_folder(self):
         folder = filedialog.askdirectory()
         if folder:
-            self.ad_folder = folder
+            self.settings.ad_path = folder
             self.ad_label.config(text=folder)
             self.scan_ad_files()
             self.logger.info('Ad folder set to {}', folder)
 
     def scan_music_files(self):
-        if not self.music_folder:
+        if not self.settings.music_path:
             return
 
         self.music_files = []
-        for file in os.listdir(self.music_folder):
+        for file in os.listdir(self.settings.music_path):
             if file.lower().endswith(('.mp3', '.wav', '.ogg', '.flac')):
-                self.music_files.append(os.path.join(self.music_folder, file))
+                self.music_files.append(os.path.join(self.settings.music_path, file))
 
         if not self.music_files:
             messagebox.showwarning("Предупреждение", "В выбранной папке нет музыкальных файлов")
@@ -219,13 +271,13 @@ class MusicPlayer:
             self.logger.info('Music playlist shuffled.')
 
     def scan_ad_files(self):
-        if not self.ad_folder:
+        if not self.settings.ad_path:
             return
 
         self.ad_files = []
-        for file in os.listdir(self.ad_folder):
+        for file in os.listdir(self.settings.ad_path):
             if file.lower().endswith(('.mp3', '.wav', '.ogg', '.flac')):
-                self.ad_files.append(os.path.join(self.ad_folder, file))
+                self.ad_files.append(os.path.join(self.settings.ad_path, file))
 
         if not self.ad_files:
             messagebox.showwarning("Предупреждение", "В выбранной папке нет рекламных файлов")
@@ -301,7 +353,7 @@ class MusicPlayer:
         pygame.mixer.music.stop()
 
     def set_volume(self, value):
-        pygame.mixer.music.set_volume(float(value) / 100)
+        self.settings.volume = float(value) / 100
         self.logger.info('Set volume {}', float(value)/100)
 
     def handle_ad_track(self, track: Track):
@@ -327,9 +379,9 @@ class MusicPlayer:
 
         else:
             current_time = time.time()
-            self.update_ad_timer(self.ad_interval + self.last_ad_time - current_time)
+            self.update_ad_timer(self.settings.ad_interval + self.last_ad_time - current_time)
             # Проверяем, прошел ли интервал с последней рекламы
-            if (current_time - self.last_ad_time >= self.ad_interval and
+            if (current_time - self.last_ad_time >= self.settings.ad_interval and
                     not self.is_playing_ad and
                     self.player_state == PlayerState.PLAY and not self.is_ad_awaiting):
                 # Если играет музыка, ставим воспроизведение рекламы в очередь
@@ -406,3 +458,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# Сохранять в настройки путь рекламы, путь музыки, громкость, интервал рекламы
