@@ -22,7 +22,7 @@ SETTINGS_PATH = Path(__file__).parent / 'settings.json'
 class Settings(BaseModel):
     ad_path: str = ""
     music_path: str = ""
-    internal_volume: float
+    internal_volume: float = 0.0
     ad_interval: int = 600
 
     @property
